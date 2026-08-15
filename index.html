@@ -692,8 +692,9 @@
     </div>
 
     <script>
-        const API_BASE_URL = 'https://z5gcw5yq25fs4k.api.runpod.ai';
-        const SEQUENTIAL_ENDPOINT = `${API_BASE_URL}/pipeline/sequential`;
+        const SEQUENTIAL_ENDPOINT = '/api/analyze';
+        const ANALYSIS_STATUS_ENDPOINT = '/api/analyze/status';
+        const ANALYSIS_TIMEOUT_MS = 14 * 60 * 1000;
 
         const classMap = {
             'Patr\u00f3n microvascular normal': 'sano',
@@ -902,12 +903,26 @@
         }
 
         function normalizeSequentialResponse(apiResponse) {
-            const biomarkers = apiResponse?.pvbm?.biomarkers || {};
-            const classification = apiResponse?.fuzzy_tree?.classification || {};
+            const payloadCandidates = [
+                apiResponse,
+                apiResponse?.result,
+                apiResponse?.output,
+                apiResponse?.data
+            ];
+            const payload = payloadCandidates.find((candidate) =>
+                candidate?.pvbm?.biomarkers || candidate?.fuzzy_tree?.classification
+            );
+
+            if (!payload) {
+                throw new Error('RunPod completo el analisis, pero no devolvio biomarcadores ni clasificacion.');
+            }
+
+            const biomarkers = payload?.pvbm?.biomarkers || {};
+            const classification = payload?.fuzzy_tree?.classification || {};
             const classificationValue =
                 classification.etiqueta ||
                 classification.best_rule_soft_label ||
-                'Perfil mixto o indeterminado';
+                'Clasificacion no disponible';
 
             return {
                 crae: formatMetric(biomarkers.craek_um ?? biomarkers.craek, 2),
@@ -946,6 +961,9 @@
 
             const response = await fetch(SEQUENTIAL_ENDPOINT, {
                 method: 'POST',
+                headers: {
+                    'Accept': 'application/json'
+                },
                 body: requestData
             });
 
@@ -953,7 +971,38 @@
                 throw new Error(await extractErrorMessage(response));
             }
 
-            return response.json();
+            const job = await response.json();
+            if (response.status !== 202 || !job?.job_id) {
+                return job;
+            }
+
+            const deadline = Date.now() + ANALYSIS_TIMEOUT_MS;
+            let pollDelayMs = 1500;
+
+            while (Date.now() < deadline) {
+                await new Promise((resolve) => setTimeout(resolve, pollDelayMs));
+
+                const statusResponse = await fetch(
+                    `${ANALYSIS_STATUS_ENDPOINT}?job_id=${encodeURIComponent(job.job_id)}`,
+                    { headers: { 'Accept': 'application/json' } }
+                );
+
+                if (!statusResponse.ok) {
+                    throw new Error(await extractErrorMessage(statusResponse));
+                }
+
+                const statusPayload = await statusResponse.json();
+                if (statusPayload.status === 'completed') {
+                    return statusPayload.result;
+                }
+                if (statusPayload.status === 'failed') {
+                    throw new Error(statusPayload.detail || 'El analisis no pudo completarse.');
+                }
+
+                pollDelayMs = Math.min(5000, Math.round(pollDelayMs * 1.35));
+            }
+
+            throw new Error('El analisis tardo demasiado en completarse. Intenta nuevamente.');
         }
 
         // Mostrar resultados
